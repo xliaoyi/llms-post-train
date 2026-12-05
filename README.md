@@ -1,5 +1,9 @@
 # llms-post-train: teacher trajectories for dbt agent distillation
 
+> **Phase 2 (Nov–Dec 2026):** rejection-sampling fine-tuning of Qwen3.6-35B-A3B after the environment and verifier
+> rebuild, its evaluation on 17 held-out tasks under the native verifier and a stricter audit:
+> see [`rft-qwen3.6/`](rft-qwen3.6/README.md).
+
 Agent rollouts of two teacher models, **gpt-5.6-luna** and **claude-opus-5-5**, on dbt analytics tasks, plus
 evaluation rollouts of the open-weight students (zero-shot and after LoRA SFT on the teacher trajectories) and the
 code that produced them (`code/`).

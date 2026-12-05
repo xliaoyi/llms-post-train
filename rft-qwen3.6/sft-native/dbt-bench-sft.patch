@@ -1,0 +1,251 @@
+diff --git a/sft/convert.py b/sft/convert.py
+index bedaf3f..7f9d06c 100755
+--- a/sft/convert.py
++++ b/sft/convert.py
+@@ -30,10 +30,19 @@ _spec = importlib.util.spec_from_file_location("bss", SPEC)
+ bss = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(bss)
+ 
+ 
++LABEL_RULE = "kept"   # "kept": lora-rs-v1 rule (joint_after for deb); "native": task verifier only
++
++
+ def selection_ok(s):
+     if s.get("campaign") != "rollouts-train-v1":
+         return "other_campaign"
+     bench = s.get("bench")
++    if LABEL_RULE == "native":
++        if s.get("native") != 1 or s.get("label") != 1:
++            return "label_not_1"
++        if s.get("label_field") != "native":
++            return "label_field_not_native"
++        return None
+     want = s.get("joint_after") if bench == "deb" else s.get("native")
+     if want != 1 or s.get("label") != 1:
+         return "label_not_1"
+@@ -100,10 +109,14 @@ def main():
+     ap.add_argument("--model", default=MODEL_DIR,
+                     help="local dir with tokenizer files + chat_template.jinja (default $MODEL_SNAPSHOT)")
+     ap.add_argument("--preserve-thinking", action="store_true")
++    ap.add_argument("--label-rule", choices=["kept", "native"], default="kept",
++                    help="native: keep every run whose task verifier passed (no audit)")
+     ap.add_argument("--use-rendered", action="store_true",
+                     help="trust the text/assistant_spans stored by the spec script's --render\n(use when this venv's apply_chat_template does not match the server)")
+     ap.add_argument("--dump-text", help="write first sample's rendering + decoded loss spans here")
+     a = ap.parse_args()
++    global LABEL_RULE
++    LABEL_RULE = a.label_rule
+     if not a.model:
+         ap.error("pass --model or set MODEL_SNAPSHOT")
+     from transformers import AutoTokenizer
+diff --git a/train/train.py b/train/train.py
+index f17cf8a..1b9dd2c 100755
+--- a/train/train.py
++++ b/train/train.py
+@@ -25,7 +25,8 @@ Metrics -> <out>/metrics.jsonl (+ tensorboard on rank 0), LoRA ckpts -> <out>/ck
+ 995ad96eacd98c81ed38be0c5b274b04031597b0. Loading it from node-local disk is much faster when
+ four ranks read it at once.
+ """
+-import argparse, json, math, os, random, time
++import contextlib
++import argparse, json, math, os, random, sys, time
+ import torch
+ import torch.distributed as dist
+ import torch.nn.functional as F
+@@ -66,6 +67,25 @@ def parse():
+                     help="run routed experts in token chunks, each under its own checkpoint (0=off); "
+                          "cuts the S*top_k*hidden grouped_mm peak that OOMs >100k tokens")
+     ap.add_argument("--experts-impl", default="grouped_mm")
++    ap.add_argument("--pp-gpus", type=int, default=1,
++                    help="single process: spread the decoder layers over this many local GPUs "
++                         "(naive model parallel, for GPUs too small for a full copy); WORLD must be 1")
++    ap.add_argument("--offload-act", action="store_true",
++                    help="keep the tensors saved outside checkpointed regions (the per-layer "
++                         "checkpoint inputs) in pinned CPU memory; same math, less GPU memory")
++    ap.add_argument("--offload-recompute-min", type=int, default=0,
++                    help="for samples at least this long, the activations saved while a layer is "
++                         "recomputed in backward go to pinned CPU memory (same math); 0 = never")
++    ap.add_argument("--gdn-segment", type=int, default=0,
++                    help="run the linear-attention kernel in checkpointed segments of this many "
++                         "tokens (bit-identical results, less backward memory); 0 = off")
++    ap.add_argument("--pipe-threads", type=int, default=1,
++                    help="with --pp-gpus: run up to this many samples of a step at once, one thread "
++                         "each, so different GPUs work on different samples (same summed gradient)")
++    ap.add_argument("--pipe-budget", type=int, default=110000,
++                    help="max tokens of samples in flight together; a longer sample runs alone")
++    ap.add_argument("--pp-split", default="",
++                    help="comma list: first layer index on each GPU after the first (default: even)")
+     ap.add_argument("--bench", action="store_true", help="per-sample memory/timing, length-sorted order")
+     ap.add_argument("--time-budget", type=float, default=0.0,
+                     help="seconds; stop (and checkpoint) before exceeding this")
+@@ -81,6 +101,8 @@ GROUPS = {
+ RANK = int(os.environ.get("RANK", 0))
+ WORLD = int(os.environ.get("WORLD_SIZE", 1))
+ LOCAL_RANK = int(os.environ.get("LOCAL_RANK", 0))
++import threading
++_TL = threading.local()          # per-thread: does the sample this thread runs offload its recompute?
+ 
+ 
+ def log(*a):
+@@ -93,8 +115,20 @@ def load_model(args, device):
+     cfg = AutoConfig.from_pretrained(args.model)
+     tcfg = getattr(cfg, "text_config", cfg)
+     tcfg.use_cache = False
++    dm = {"": device}
++    if args.pp_gpus > 1:
++        assert WORLD == 1, "--pp-gpus needs a single process"
++        L, G = tcfg.num_hidden_layers, args.pp_gpus
++        cuts = [int(x) for x in args.pp_split.split(",")] if args.pp_split else \
++            [round(L * g / G) for g in range(1, G)]
++        assert len(cuts) == G - 1
++        dm = {"model.embed_tokens": 0, "model.rotary_emb": 0,
++              "model.norm": G - 1, "lm_head": G - 1}
++        for i in range(L):
++            dm[f"model.layers.{i}"] = sum(i >= c for c in cuts)
++        log(f"model parallel over {G} GPUs, first layers per GPU: {[0] + cuts}")
+     model = Qwen3_5MoeForCausalLM.from_pretrained(
+-        args.model, config=tcfg, dtype=torch.bfloat16, device_map={"": device},
++        args.model, config=tcfg, dtype=torch.bfloat16, device_map=dm,
+         attn_implementation=args.attn, experts_implementation=args.experts_impl)
+     missing = [n for n, p in model.named_parameters() if p.device.type == "meta"]
+     assert not missing, f"params left on meta: {missing[:5]}"
+@@ -206,6 +240,13 @@ def main():
+         json.dump(vars(args) | {"world_size": WORLD}, open(os.path.join(args.out, "args.json"), "w"), indent=1)
+     random.seed(args.seed); torch.manual_seed(args.seed)
+ 
++    if os.environ.get("TORCH_MEM_FRACTION"):
++        for d in range(max(1, args.pp_gpus)):
++            torch.cuda.set_per_process_memory_fraction(float(os.environ["TORCH_MEM_FRACTION"]), d)
++    if args.gdn_segment:
++        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++        import gdn_segment
++        gdn_segment.patch(args.gdn_segment, log)
+     data = load_data(args)
+     t0 = time.time()
+     model = load_model(args, device)
+@@ -213,6 +254,26 @@ def main():
+         patch_moe_chunking(model, args.moe_chunk)
+     log(f"model loaded in {time.time()-t0:.0f}s")
+     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
++    if args.offload_recompute_min > 0:
++        # Long samples: reentrant checkpoint per layer; its recompute (inside backward, grad on)
++        # runs under save_on_cpu, so the layer's saved activations wait in pinned CPU memory
++        # instead of on the GPU. Same math; short samples keep the non-reentrant path.
++        def _ckpt(fn, *a, **k):
++            if not getattr(_TL, "offload", False):
++                return checkpoint(fn, *a, use_reentrant=False, **k)
++            assert not k, "reentrant checkpoint takes positional args only"
++            def run(*x):
++                if torch.is_grad_enabled():
++                    with torch.autograd.graph.save_on_cpu(pin_memory=True):
++                        return fn(*x)
++                return fn(*x)
++            return checkpoint(run, *a, use_reentrant=True)
++        n = 0
++        for m in model.modules():
++            if hasattr(m, "_gradient_checkpointing_func"):
++                m._gradient_checkpointing_func = _ckpt; n += 1
++        log(f"recompute offload for samples >= {args.offload_recompute_min} tokens: {n} layers")
++        assert n > 0
+     model.config.use_cache = False
+     model = add_lora(model, args)
+     model.enable_input_require_grads()
+@@ -277,6 +338,7 @@ def main():
+             dist.barrier()
+ 
+     model.train()
++    warmed = [False]
+     cache_ep, cache_b, stop = None, None, False
+     while step < total and not stop:
+         tstep = time.time()
+@@ -293,22 +355,73 @@ def main():
+         else:
+             denom = len(batch) * max(1, n_tok_local)
+         loss_sum, tok_sum, seq_tok = 0.0, 0, 0
+-        torch.cuda.reset_peak_memory_stats(device)
+-        for b in mine:
++        for d in range(max(1, args.pp_gpus)):
++            torch.cuda.reset_peak_memory_stats(d if args.pp_gpus > 1 else device)
++        def run_one(b):
+             ids = b["ids"].to(device)[None]
+-            out = base.model(input_ids=ids, use_cache=False)
++            _TL.offload = bool(args.offload_recompute_min) and ids.shape[1] >= args.offload_recompute_min
++            with (torch.autograd.graph.save_on_cpu(pin_memory=True) if args.offload_act
++                  else contextlib.nullcontext()):
++                out = base.model(input_ids=ids, use_cache=False)
+             h = out.last_hidden_state[0]
+-            pos = b["tgt_pos"].to(device)
++            pos = b["tgt_pos"].to(h.device)
+             hs = h.index_select(0, pos - 1)
+-            tg = ids[0].index_select(0, pos)
++            tg = ids[0].to(h.device).index_select(0, pos)
+             ls = chunked_ce(hs, lm_head, tg, args.ce_chunk)
+             (ls / denom).backward()
+             del out, h, hs
+-            loss_sum += ls.item(); tok_sum += len(pos); seq_tok += ids.shape[1]
++            lv = ls.item()
+             if args.bench:
+                 print(f"  [r{RANK}] sample {b['id']} T={ids.shape[1]} loss_tok={len(pos)} "
+-                      f"loss={ls.item()/len(pos):.4f} "
+-                      f"peak={torch.cuda.max_memory_allocated(device)/2**30:.1f}G", flush=True)
++                      f"loss={lv/len(pos):.4f} "
++                      f"peak={[round(torch.cuda.max_memory_allocated(d)/2**30, 1) for d in range(max(1, args.pp_gpus))]}G", flush=True)
++            return lv, len(pos), ids.shape[1]
++
++        if args.pipe_threads <= 1:
++            results = [run_one(b) for b in mine]
++        else:
++            cond = threading.Condition()
++            st = {"n": 0, "tok": 0}
++            pending = sorted(mine, key=lambda b: -len(b["ids"]))
++            results, errors = [], []
++
++            def can_start(T):
++                if st["n"] == 0:
++                    return True
++                return warmed[0] and st["n"] < args.pipe_threads and st["tok"] + T <= args.pipe_budget
++
++            def worker():
++                torch.cuda.set_device(0)
++                while True:
++                    with cond:
++                        while True:
++                            if errors or not pending:
++                                return
++                            pick = next((b for b in pending if can_start(len(b["ids"]))), None)
++                            if pick is not None:
++                                pending.remove(pick); T = len(pick["ids"])
++                                st["n"] += 1; st["tok"] += T
++                                break
++                            cond.wait()
++                    try:
++                        r = run_one(pick)
++                    except BaseException as e:   # surface in the main thread
++                        r = None; errors.append(e)
++                    with cond:
++                        st["n"] -= 1; st["tok"] -= T
++                        if r is not None:
++                            results.append(r)
++                        warmed[0] = True         # first sample alone: kernels autotune single-threaded
++                        cond.notify_all()
++            ths = [threading.Thread(target=worker, daemon=True) for _ in range(args.pipe_threads)]
++            for t in ths:
++                t.start()
++            for t in ths:
++                t.join()
++            if errors:
++                raise errors[0]
++        for lv, nt, sq in results:
++            loss_sum += lv; tok_sum += nt; seq_tok += sq
+         if WORLD > 1:
+             for p in trainable:
+                 if p.grad is None:
+@@ -321,7 +434,8 @@ def main():
+             dist.all_reduce(pk, op=dist.ReduceOp.MAX)
+             peak_max = pk[0].item()
+         else:
+-            peak_max = torch.cuda.max_memory_allocated(device)
++            peak_max = max(torch.cuda.max_memory_allocated(d) for d in range(args.pp_gpus)) \
++                if args.pp_gpus > 1 else torch.cuda.max_memory_allocated(device)
+         gn = torch.nn.utils.clip_grad_norm_(trainable, args.clip).item()
+         lr = lr_at(step)
+         for g in opt.param_groups:
