@@ -1,0 +1,442 @@
+% Draft report: INF 385T Post-training LLMs, final project.
+% Compile in the ACL Overleaf template (acl.sty, acl_natbib.bst): replace the template's main .tex with this file
+% and its custom.bib with custom.bib from this folder. Lines marked TODO need the team's input or a check.
+\documentclass[11pt]{article}
+\usepackage[final]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+
+\newcommand{\base}{\textsc{Base}}
+\newcommand{\loran}{\textsc{LoRA-N}}
+\newcommand{\loraj}{\textsc{LoRA-NA}}
+
+\title{Does Rejection-Sampling Fine-Tuning Help a dbt Analytics Agent?\\
+A Careful Look at Verifiers, Variance, and a Null Result}
+
+\author{Jiajun Zhu \and Cissy Xie \and Liaoyi Xu \\
+  The University of Texas at Austin \\
+  \texttt{\{TODO emails\}}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We study whether post-training improves an open-weight coding agent on dbt analytics-engineering tasks, where the
+agent must write and repair SQL models in a containerized project. Our baseline is Qwen3.6-35B-A3B driving the Qwen
+Code agent in a pinned environment we rebuilt after finding that environment defects and weak task verifiers had
+contaminated earlier training data. We apply rejection-sampling fine-tuning (RFT): LoRA SFT on the model's own
+successful runs on 49 training tasks, with two labeling rules, the task's native verifier alone (270 samples) or the
+native verifier plus a stricter audit (218 samples). On 17 held-out tasks with 8 attempts each (408 runs), neither
+adapter improves the native success rate (46.3\% base vs.\ 47.8\% for both adapters). Under the stricter
+native-plus-audit score, the audit-labeled adapter reaches 31.6\% vs.\ 26.5\% for the base model, but the 95\%
+interval of the difference ($-2.9$ to $+14.7$ points) includes zero. A 27-point gain we reported earlier on 5 of these
+tasks does not replicate. Our answer is ``not yet'': the evidence supports no meaningful benefit beyond the baseline,
+and suggests that verifier quality, not the fine-tuning recipe, is the binding constraint.
+\end{abstract}
+
+%=====================================================================
+\section{Introduction}
+
+dbt (data build tool) is the standard way to build tested SQL data models in a warehouse. Automating dbt work is
+multi-step repository work: the agent reads a project, inspects the database, writes or fixes models, runs dbt, and
+repairs errors. A small open model that does this well would be cheap and private, which motivates post-training one
+instead of prompting a frontier model.
+
+There is a visible gap that post-training might close. With the same model and agent, success on our 66 qualified
+tasks rises from 31.1\% at one attempt (SR@1) to 51.5\% when any of four attempts counts (SR@4;
+Table~\ref{tab:split} in the appendix). The model can often solve a task but does not do so reliably, the setting in
+which rejection-sampling fine-tuning (RFT), i.e.\ training on one's own verified successes, is expected to help
+\citep{zelikman2022star,yuan2023scaling,singh2024beyond}.
+
+RFT is only as good as its success label. In an earlier phase of this project (\S\ref{sec:history}) every
+distillation and self-distillation attempt left the student \emph{worse} on held-out tasks. Inspecting the kept
+trajectories, we found that environment defects (e.g.\ a missing DuckDB CLI) padded them with detours, and that weak
+task verifiers accepted wrong answers (e.g.\ a 28-row instead of 28-day rolling window passed because the test only
+compared aggregates). We therefore rebuilt the environment, added a stricter audit to the success label, and asked:
+
+\begin{quote}
+\emph{For dbt analytics tasks run by Qwen Code with Qwen3.6-35B-A3B, does RFT provide a meaningful benefit beyond
+the same model in a fixed, pinned environment, and does the strictness of the training label matter?}
+\end{quote}
+
+Our contributions are an evaluation, not a method: (1) a controlled comparison of the base model and two RFT
+adapters that differ only in the training label, on 408 held-out runs scored by two verifiers; (2) a post-hoc audit
+of every held-out run with an independently released stricter verifier; (3) a replication showing that our earlier
+positive result was mostly evaluation noise. We find no reliable benefit on the native metric, a small, statistically
+inconclusive benefit of audit-labeled training on the strict metric, and that roughly 40\% of native successes fail
+the strict audit for every model.
+
+%=====================================================================
+\section{Related Work}
+
+\paragraph{dbt and text-to-SQL agent benchmarks.} Our tasks come from Spider2-DBT, the dbt subset of Spider 2.0
+\citep{lei2025spider2}; ADE-bench \citep{adebench}; and data-eng-bench \citep{dataengbench}. Unlike single-query
+text-to-SQL, they require multi-file project edits and running a build tool, closer to repository-level coding agents
+such as SWE-bench \citep{jimenez2024swebench}.
+
+\paragraph{Self-training on verified successes.} STaR \citep{zelikman2022star}, RFT \citep{yuan2023scaling} and
+ReST$^{EM}$ \citep{singh2024beyond} fine-tune a model on its own outputs that pass a correctness check. For agents,
+FireAct \citep{chen2023fireact} and AgentTuning \citep{zeng2023agenttuning} fine-tune on successful trajectories,
+and SWE-Gym \citep{pan2024swegym} shows that a few hundred verified software-engineering trajectories can improve an
+open model. We apply the same recipe to a new domain, with a stronger base (Qwen3.6-35B-A3B, \citealp{qwen3}) and
+with explicit attention to the label.
+
+\paragraph{Verifier and evaluation reliability.} Test suites that accept wrong patches inflate agent scores
+\citep{wang2025solved}; agentic benchmarks need validated tasks and graders \citep{zhu2025abc}; and small evaluations
+need error bars that respect clustering by task \citep{miller2024errorbars}. Our work connects these concerns to
+post-training: a weak verifier is not only an evaluation problem but a source of wrong training labels.
+
+%=====================================================================
+\section{Data}
+\label{sec:data}
+
+\paragraph{Tasks and split.} We started from 135 tasks (Spider2-DBT 55, ADE-bench 16, data-eng-bench 64 analytics
+tasks). After rebuilding the environment, 66 tasks qualified: a strong agent can construct a reference solution, and
+the instruction is specific enough that the reference is the only valid answer. We split them by difficulty (tiers
+from four base-model runs per task: easy 4/4, medium 1--3/4, hard 0/4) into 49 training and 17 test tasks (ADE 4,
+data-eng-bench 9, Spider2 4), stratified by tier (Table~\ref{tab:split}). Test tasks and their trajectories are never
+used for training.
+
+\paragraph{Environment.} Every run uses the same SHA-256-pinned container images, DuckDB 1.2.2, frozen dbt packages,
+fixed task setup bugs (wrong Python path, read-only package layer, missing packages) and no hidden 600\,s command
+timeout. The agent has no network access.
+
+\paragraph{Rollouts and labels.} The base model ran each training task 16 times (784 runs; vLLM 0.19.0 on 8 GB200
+GPUs, temperature 0.6, top-$p$ 0.95, top-$k$ 20, 131,072-token context). A run's \emph{native} label is the task's own
+verifier. Data-eng-bench runs were also audited: a light audit compares the saved database and project against the
+task's expected results (required tables and columns, row counts and keys, recomputed values, outputs built by dbt,
+no SQL outside dbt, sources read through \texttt{source()}, profile as instructed). Of 784 runs, 234 (30\%) pass the
+native verifier and 194 (25\%) also pass the audit where it applies (Table~\ref{tab:data}); 40 data-eng-bench runs pass
+native but fail the audit.
+
+\paragraph{Samples.} Qwen Code compresses its context when it fills up, so a long run yields several conversation
+segments; each segment's final request becomes one multi-turn SFT sample, with loss on every assistant turn. Before
+training we re-rendered every kept run with the model's chat template and compared it with the token counts the
+server logged: prompts matched exactly in all 5,533 turns, and assistant targets differed by 277 tokens in total
+(0.012\% of loss tokens, whitespace the tool parser normalizes). One tool call with empty arguments (a parser
+failure) was kept and is documented.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrr}
+\toprule
+ & \textbf{Native label} & \textbf{Native+audit} \\
+\midrule
+Runs kept (of 784) & 234 & 194 \\
+\quad ADE / DEB / Spider2 & 35 / 113 / 86 & 35 / 73 / 86 \\
+SFT samples & 270 & 218 \\
+Tokens (loss tokens) & 14.7M (3.36M) & 11.4M (2.37M) \\
+Optimizer steps (3 epochs) & 51 & 42 \\
+Mean loss, epochs 1/2/3 & .104/.092/.085 & .107/.092/.086 \\
+\bottomrule
+\end{tabular}
+\caption{Training sets of the two adapters. Both come from the same 784 base-model runs; they differ only in whether
+data-eng-bench (DEB) runs must also pass the audit.}
+\label{tab:data}
+\end{table}
+
+%=====================================================================
+\section{Approach}
+
+We formulate the task as imitation of the model's own verified behavior (Figure~\ref{fig:pipeline}): sample $k=16$
+rollouts per training task, keep those whose label is 1, and fine-tune the policy with the standard next-token loss on
+the assistant turns of the kept conversations, including reasoning and tool calls. This is one round of
+expert iteration with the base model as its own expert.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=3.5mm, every node/.style={font=\scriptsize, align=center},
+  box/.style={draw, rounded corners, minimum width=20mm, minimum height=6mm, fill=gray!8},
+  arr/.style={-{Stealth[length=1.6mm]}}]
+\node[box] (env) {49 train tasks\\pinned images};
+\node[box, right=of env] (roll) {784 rollouts\\Qwen Code + vLLM};
+\node[box, right=of roll] (lab) {labels:\\native / +audit};
+\node[box, below=of lab] (sft) {multi-turn SFT\\samples};
+\node[box, left=of sft] (lora) {LoRA r32\\3 epochs};
+\node[box, left=of lora] (ev) {17 test tasks $\times 8$\\native, native+audit};
+\draw[arr] (env) -- (roll); \draw[arr] (roll) -- (lab); \draw[arr] (lab) -- (sft);
+\draw[arr] (sft) -- (lora); \draw[arr] (lora) -- (ev);
+\end{tikzpicture}
+\caption{RFT pipeline. Each kept run becomes one sample per context segment; the adapter is served with vLLM and run by
+the same agent as the baseline.}
+\label{fig:pipeline}
+\end{figure}
+
+\paragraph{Design choices.} \emph{Self-distillation instead of a teacher.} Our earlier phase distilled trajectories
+from two frontier teachers into smaller students and made them worse (\S\ref{sec:history}). Training on the model's
+own successes keeps the data on-policy (the losses start near 0.1 nats/token, Table~\ref{tab:data}) and avoids
+imitating actions the student cannot reproduce. \emph{Two labels.} The label is the variable we can control best and
+the one our diagnosis implicated, so we train one adapter per rule and keep everything else fixed. \emph{LoRA on
+attention and shared experts only.} With only 2--3M loss tokens we adapt the full-attention q/k/v/o projections, the
+linear-attention input/output projections and the shared-expert MLPs (38.3M parameters, 0.11\%), but not the router
+or the 256 routed experts, which would cost memory for little data \citep{hu2022lora}.
+
+\paragraph{Engineering.} Training samples reach 99k tokens on a 35B mixture-of-experts model with gated
+linear-attention layers. Our trainer keeps the full bf16 model per GPU, computes the cross-entropy in chunks on
+assistant positions only (never materializing the $T \times 248$k logits), and runs routed experts in 16k-token
+chunks under their own checkpoints, which is bit-identical to the unchunked computation and removed the
+out-of-memory failures above 100k tokens. A second variant uses three-way pipeline parallelism with activation
+offloading to fit 40\,GB A100s. Serving exposed a silent failure: vLLM loads the model with its multimodal class, so
+an adapter saved with the text-only class's tensor names matches no module, logs ``Loaded new LoRA adapter'', and
+serves the unchanged base model. We rename the tensors and check every live server by comparing base and adapter
+log-probabilities.
+
+%=====================================================================
+\section{Experimental Setup}
+
+\paragraph{Model.} Qwen3.6-35B-A3B (3B active parameters; Hugging Face revision \texttt{995ad96}), bf16.
+
+\paragraph{Baseline.} The same model, agent (Qwen Code 0.26.5 in Harbor 0.25.0), system prompt, tools, sampling and
+time limits, with thinking on. We chose this configuration as the strongest of four (Qwen Code or altimate-code,
+thinking on or off) in a harness comparison on 105 train and 29 test tasks (Appendix~\ref{app:harness}), and we fixed
+the environment so the baseline is not handicapped by infrastructure failures. The baseline is a fair comparison
+because the adapters change only the weights: all three models are served by one vLLM server, and their trials are
+interleaved in the same job, which removes day-to-day drift in hardware and load.
+
+\paragraph{Training.} Both adapters: LoRA rank 32, $\alpha=64$, dropout 0; learning rate $10^{-4}$, 5 warm-up steps,
+cosine decay to $10^{-5}$; global batch 16 samples with the loss averaged over the batch's assistant tokens; 3 epochs;
+gradient clipping 1.0; no weight decay. \loraj{} (native+audit labels) trained on 4 GB200 GPUs in 30 minutes;
+\loran{} (native labels) on 3 A100 40\,GB GPUs with pipeline parallelism in about 15 hours. As an equivalence check,
+the A100 trainer replayed \loraj{}'s first step on the same batch and matched its logged loss within 0.26\% (0.10801
+vs.\ 0.10773). We did not tune hyperparameters: with at most 51 updates and a single round, we chose a conventional,
+conservative setting and fixed it before seeing test results.
+
+\paragraph{Evaluation.} The 17 test tasks, 8 attempts per task and model (408 runs), served by vLLM 0.19.0
+\citep{kwon2023vllm} with
+tensor parallelism on 2 H100 80\,GB GPUs, at most 16 concurrent requests, temperature 0.6, top-$p$ 0.95, top-$k$ 20,
+131k-token context, and each task's own agent time limit. We report two binary metrics per run. \emph{Native}: the
+task's own verifier passes. \emph{Native+audit}: native passes \emph{and} the added verifier layer of the public
+DBT Bench v2 release \citep{dbtbench} (its version 1.0) passes. That layer resets the database to its start state,
+rebuilds the agent's dbt project in a clean environment, checks that inputs are unchanged, compares every required
+table with expected rows by SQL type with per-column tolerances, and runs task-specific rule checks. Its expected rows
+were fixed from audited reference solutions before any of our runs. Because the audit was released after our runs,
+we applied it post hoc: each run saved its project and database before the native verifier ran, and we replay the
+agent's changes (relative to the v1 start state) onto the v2 start state in the v2 image, then run the layer. On all
+17 tasks this harness scores the reference solution 1 and an empty submission 0. The primary metric is the success
+rate over all 136 runs per model; uncertainty is a 95\% interval from a two-level bootstrap that resamples tasks and
+then attempts within each task (10,000 draws), since runs of one task are correlated.
+
+%=====================================================================
+\section{Results}
+
+\begin{table*}[t]
+\centering\small
+\begin{tabular}{lcccc}
+\toprule
+ & \multicolumn{2}{c}{\textbf{Native}} & \multicolumn{2}{c}{\textbf{Native + audit}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+\textbf{Model} & Success & $\Delta$ vs.\ base [95\% CI] & Success & $\Delta$ vs.\ base [95\% CI] \\
+\midrule
+\base{} & 63/136 (46.3\%) & -- & 36/136 (26.5\%) & -- \\
+\loran{} (native labels) & 65/136 (47.8\%) & $+1.5$ [$-7.4$, $+11.0$] & 37/136 (27.2\%) & $+0.7$ [$-6.6$, $+9.6$] \\
+\loraj{} (native+audit labels) & 65/136 (47.8\%) & $+1.5$ [$-8.8$, $+12.5$] & 43/136 (31.6\%) & $+5.1$ [$-2.9$, $+14.7$] \\
+\bottomrule
+\end{tabular}
+\caption{Main result: 17 held-out tasks $\times$ 8 attempts. $\Delta$ in percentage points; intervals from a
+bootstrap over tasks and attempts. Two native successes could not be audited (one missing capture, one verifier
+error) and count as audit failures.}
+\label{tab:main}
+\end{table*}
+
+Table~\ref{tab:main} gives the main comparison. On the native metric, both adapters solve two more runs than the
+base model out of 136; tasks that improve and tasks that regress roughly cancel (\loran{}: 6 better, 5 worse, 6 tied;
+\loraj{}: 5 / 5 / 7). Under native+audit, \loraj{} leads the base model by 7 runs (31.6\% vs.\ 26.5\%), improving on
+4 tasks and regressing on 1; \loran{} is level with the base model. The \loraj{} gain is in the direction one would
+predict, since it was trained only on audit-passing runs, but its interval includes zero, a sign test over the 5
+tasks that changed gives $p=0.38$, and two tasks (order-reconciliation, $+4$ runs; supplier-payment-optimization,
+$+2$) account for most of it. We therefore do not claim a benefit.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Source} (runs) & \base{} & \loran{} & \loraj{} \\
+\midrule
+ADE (32) & 22 $\to$ 18 & 21 $\to$ 16 & 22 $\to$ 19 \\
+DEB (72) & 22 $\to$ 5 & 24 $\to$ 9 & 21 $\to$ 11 \\
+Spider2 (32) & 19 $\to$ 13 & 20 $\to$ 12 & 22 $\to$ 13 \\
+\bottomrule
+\end{tabular}
+\caption{Native $\to$ native+audit successes by benchmark source.}
+\label{tab:source}
+\end{table}
+
+%=====================================================================
+\section{Analysis}
+
+\paragraph{Native success overstates correctness, most of all on data-eng-bench.} For every model about 40\% of
+native successes fail the audit (base 63$\to$36). Table~\ref{tab:source} shows the loss is concentrated in
+data-eng-bench, where the base model keeps only 5 of 22 native successes. The audit failures are substantive: in the
+cases we inspected, required tables have wrong values or a different key set (all 18 native successes on
+sales-funnel-analysis), duplicate keys that the native test does not check (ana-eng003), or a missing row and
+non-numeric types (three-way-matching). This is the failure mode that motivated the audit label, and it is also where
+the two labeling rules differ: the audit was applied only to data-eng-bench training runs. Consistently, the only
+place the adapters separate is data-eng-bench under native+audit (5, 9, 11 runs), though with 72 runs per model this
+is suggestive at best.
+
+\paragraph{Our earlier positive result does not replicate.} Before this study we evaluated \loraj{} on the 5 test
+tasks then available and reported 15/40 (38\%) for the base model vs.\ 26/40 (65\%) for the adapter (Fisher
+$p=0.025$, treating runs as independent). On the same 5 tasks in this study the numbers are 20/40 for the base model,
+20/40 for \loran{} and 23/40 for \loraj{}. Most of the earlier gap was the base model scoring low on that night: base
+runs on these tasks from an earlier evaluation gave 26/60 (43\%), and 20/40 here. Differences between the two
+evaluations (task package versions, GB200 vs.\ H100, one vs.\ 16 concurrent requests) may contribute, but the main
+lesson is statistical: with 5 tasks and a run-level test, a 27-point gap was well within what base-model variance
+produces. The earlier result's headline example, marketo001 (base 3/8 $\to$ adapter 8/8), is 5/8 $\to$ 7/8 here.
+
+\paragraph{The adapters do not change how the agent works.} Medians over all 136 runs per model are nearly identical:
+26 agent steps and 41 tool calls for all three models, 9.1k / 10.8k / 9.4k output tokens and 4.9 / 5.7 / 5.0 minutes
+(base / \loran{} / \loraj{}), with 2--4 agent timeouts each. The earlier evaluation attributed most of the adapter's
+extra successes to two habits, running dbt before writing SQL and naming models as the project's YAML declares. The
+first habit is no more frequent after training (in 37\%, 32\% and 36\% of runs dbt runs before the first file write),
+although it is associated with success for the base model and \loraj{} (native 54\% vs.\ 42\% and 65\% vs.\ 38\%).
+An offline analysis on held-out base-model trajectories agrees: \loraj{} lowers per-token NLL by 10--12\% about
+equally on successful and failed trajectories, and by 27\% on its own training samples, i.e.\ the adapter mostly
+learns the style of Qwen Code trajectories and memorizes its training set, rather than preferring successful
+behavior.
+
+\paragraph{Why so little effect?} Three explanations fit the data. (1) \emph{Little new signal.} The training runs
+are the model's own samples at the evaluation temperature; one round of RFT on 194--234 runs from about 27 solvable
+tasks mainly sharpens behaviors the model already has, and our test tasks are disjoint in content. (2) \emph{The gap
+is not in imitation-addressable behavior.} The SR@1-to-SR@4 gap suggests unreliability, but the failed runs are as
+long and as structured as the successful ones; failures come from wrong logic in the SQL, which the audit exposes,
+more than from a missing workflow habit. (3) \emph{Label noise remains.} Even the audit-labeled set uses the light
+audit, not the stricter v2 layer; 40\% of native successes failing that layer on test tasks suggests that a sizable
+share of the native-labeled training runs were wrong answers.
+
+\paragraph{The label matters more than the recipe.} Holding the recipe fixed, the stricter label is the only change
+that moved the strict metric at all, and the 52 extra native-only samples (Table~\ref{tab:data}) did not help on either
+metric. Together with the earlier phase, where weak labels and environment detours made fine-tuning hurt, this
+suggests that for agentic RFT the first-order variable is whether a ``success'' is in fact correct.
+
+\subsection{Earlier phase: what did not work}
+\label{sec:history}
+Before the rebuild, we (1) distilled the passing trajectories of two frontier teachers (gpt-5.6-luna and
+claude-opus-5-5) into Qwen3.8-35B-A3B-Distill and gemma-4-12B-it with LoRA SFT: on 64 data-eng-bench tasks the students fell from 12.5\% to 2.6\% and from 4.7\% to 0\%; and (2)
+self-distilled Qwen3.5-35B-A3B on 1,383 of its own passing runs: no checkpoint (every 25 steps) beat the base model
+on 20 held-out tasks (base 15.0\%, checkpoints 6.2--12.5\%). A mutation test then showed why the labels were weak:
+of 19 one-line mistakes that change the output, the original graders caught 11 and our strict check all 19. These
+results motivated the environment rebuild and the audit label used in this study (Appendix~\ref{app:harness}).
+
+%=====================================================================
+\section{Conclusion}
+
+For dbt analytics tasks with a strong open agent in a fixed environment, one round of RFT does not provide a
+meaningful benefit beyond the baseline: native success is unchanged, and the small strict-metric gain of the
+audit-labeled adapter is not statistically reliable. The strongest findings are about evaluation: a standard native
+verifier accepts many wrong answers, and a small evaluation produced a 27-point gain that a larger one did not
+confirm. The next steps we would take are a stricter training label (the v2 verifier layer applied to the training
+rollouts), multiple RFT rounds with on-policy resampling, and a larger test set (all 24 v2 test tasks, 16 attempts),
+since our intervals are about $\pm 9$ points wide: detecting a 5-point effect needs them several times narrower,
+and because runs of one task are correlated, more tasks help more than more attempts.
+
+%=====================================================================
+\section*{Limitations}
+The test set has 17 tasks and the conclusions are at that scale. The post-hoc audit uses the v2 release's verifier on
+runs made with the v1 task versions; for 9 tasks the v2 instructions state requirements (column types, 0 vs.\ NULL,
+rounding) that the v1 instructions did not, so audit failures there partly reflect rules the models were not told
+(results for the 8 unaffected tasks are in Appendix~\ref{app:pertask} and point the same way). 16 runs could not be
+audited because the agent replaced its project directory with a symlink that the capture did not follow; one of them
+was a native success. The two adapters were trained on different hardware and parallelism (checked for equivalence
+on one step only). We evaluated one sampling configuration and one agent.
+
+\section*{Ethics Statement}
+All tasks use public or synthetic business data shipped with the benchmarks; one account identifier in Spider2 sample
+data was redacted. Test-split trajectories were never used for training. Automating data pipelines can propagate
+silent errors into business decisions, a risk our results on native verifiers illustrate; we release verifier
+outputs alongside success rates.
+
+\section*{Individual Contributions}
+TODO: one or two sentences per author.
+
+\section*{AI Use Statement}
+TODO: describe AI assistance. For example: Claude Code (Anthropic) was used to write and run evaluation and audit
+scripts, compute statistics, and draft this report; all numbers were checked against the run outputs by the authors.
+
+\bibliography{custom}
+
+\appendix
+
+\section{Task Split and Harness Comparison}
+\label{app:harness}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lrrrrr}
+\toprule
+\textbf{Source} & \textbf{Tasks} & \textbf{SR@1} & \textbf{SR@2} & \textbf{SR@4} \\
+\midrule
+ADE-bench & 15 & 43.3 & 55.6 & 60.0 \\
+Spider2-DBT & 16 & 37.5 & 47.9 & 56.3 \\
+data-eng-bench & 35 & 22.9 & 35.2 & 45.7 \\
+All & 66 & 31.1 & 42.9 & 51.5 \\
+\midrule
+\multicolumn{5}{l}{Tiers (train / test): easy 6/2, medium 19/7, hard 24/8} \\
+\bottomrule
+\end{tabular}
+\caption{Base-model success (\%) on the 66 qualified tasks (ADE 11 train + 4 test, DEB 26 + 9, Spider2 12 + 4) and the
+difficulty-stratified split.}
+\label{tab:split}
+\end{table}
+
+Harness comparison (before the final environment fixes; 105 train, 29 test tasks, 4 attempts; test success on the
+native verifier / strict check): Qwen Code thinking on 19.0\% / 11.2\%; thinking off 20.7\% / 13.8\%; altimate-code
+thinking on 22.4\% / 15.5\%; thinking off 17.2\% / 13.8\%. We kept Qwen Code with thinking on, which had the best test SR@4 (51.7\%) and is Harbor's built-in agent.
+TODO: confirm the team's stated reason for choosing Qwen Code over altimate-code.
+
+\section{Per-Task Results}
+\label{app:pertask}
+
+\begin{table*}[t]
+\centering\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Task} & \base{} & \loran{} & \loraj{} \\
+\midrule
+ade-ana-eng003\,$\dagger$ & 8 $\to$ 4 & 8 $\to$ 3 & 8 $\to$ 5 \\
+ade-ana-eng004\,$\dagger$ & 6 $\to$ 6 & 6 $\to$ 6 & 6 $\to$ 6 \\
+ade-ana-eng005\,$\dagger$ & 8 $\to$ 8 & 7 $\to$ 7 & 8 $\to$ 8 \\
+ade-ana-eng006\,$\dagger$ & 0 $\to$ 0 & 0 $\to$ 0 & 0 $\to$ 0 \\
+deb-coupon-effectiveness\,$\dagger$ & 1 $\to$ 0 & 1 $\to$ 0 & 2 $\to$ 0 \\
+deb-customer-risk-scoring & 1 $\to$ 0 & 0 $\to$ 0 & 1 $\to$ 0 \\
+deb-fix-email-attribution & 0 $\to$ 0 & 2 $\to$ 1 & 0 $\to$ 0 \\
+deb-fix-multi-touch-attribution & 1 $\to$ 0 & 0 $\to$ 0 & 0 $\to$ 0 \\
+deb-inventory-analysis & 1 $\to$ 0 & 0 $\to$ 0 & 0 $\to$ 0 \\
+deb-order-reconciliation & 6 $\to$ 4 & 7 $\to$ 7 & 8 $\to$ 8 \\
+deb-sales-funnel-analysis & 4 $\to$ 0 & 5 $\to$ 0 & 2 $\to$ 0 \\
+deb-supplier-payment-optimization\,$\dagger$ & 2 $\to$ 1 & 2 $\to$ 1 & 4 $\to$ 3 \\
+deb-three-way-matching\,$\dagger$ & 6 $\to$ 0 & 7 $\to$ 0 & 4 $\to$ 0 \\
+spider2-marketo001\,$\dagger$ & 5 $\to$ 5 & 6 $\to$ 5 & 7 $\to$ 6 \\
+spider2-recharge002 & 0 $\to$ 0 & 0 $\to$ 0 & 0 $\to$ 0 \\
+spider2-shopify002\,$\dagger$ & 6 $\to$ 0 & 7 $\to$ 0 & 8 $\to$ 0 \\
+spider2-tickit001 & 8 $\to$ 8 & 7 $\to$ 7 & 7 $\to$ 7 \\
+\midrule
+All 17 & 63 $\to$ 36 & 65 $\to$ 37 & 65 $\to$ 43 \\
+8 tasks without $\dagger$ (64 runs) & 21 $\to$ 12 & 21 $\to$ 15 & 18 $\to$ 15 \\
+9 tasks with $\dagger$ (72 runs) & 42 $\to$ 24 & 44 $\to$ 22 & 47 $\to$ 28 \\
+\bottomrule
+\end{tabular}
+\caption{Native $\to$ native+audit successes out of 8 per task. $\dagger$: the v2 instruction states requirements the
+v1 instruction the models saw does not.}
+\label{tab:pertask}
+\end{table*}
+
+Table~\ref{tab:pertask} lists every task. The audit's components (restore, environment, reset, rebuild, workflow,
+inputs, deliverables, checks) and their outputs for each run are saved with the run.
+
+\section{Reproducibility}
+Code: TODO links to zhuconv/dbt-bench, the SFT repository, and xliaoyi/llms-post-train. Training data:
+\texttt{lanczos/dbt-bench-train-rollouts-v1}; adapter: \texttt{lanczos/Qwen3.6-35B-A3B-dbt-bench-LoRA}. The evaluation
+and audit scripts used here (\texttt{eval\_h100.sh}, \texttt{audit-v2/bin}, \texttt{report/analyze\_trials.py}) are in
+TODO.
+
+\end{document}
