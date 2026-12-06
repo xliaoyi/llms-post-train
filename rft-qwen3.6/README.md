@@ -24,6 +24,7 @@ report. Per-task tables: `results/RESULTS.md` (native) and `results/RESULTS-audi
 
 ```
 report/       main.tex, custom.bib   ACL-format report draft (compile in the ACL Overleaf template); main.pdf
+              make_figures.py        figures/ (native+audit only) from results/trials.csv
               analyze_trials.py      per-run behaviour statistics -> trial_stats.json
 results/      RESULTS.md, RESULTS-audit.md      final tables
               trials.csv                         one row per run: native, audit layer, native+audit, failed components
