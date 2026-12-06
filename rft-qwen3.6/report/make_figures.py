@@ -40,28 +40,42 @@ for m, _ in MODELS:
     d = boot[m] - boot["base"]
     stats[m] = dict(rate=A[m].mean() * 100, lo=np.percentile(boot[m], 2.5), hi=np.percentile(boot[m], 97.5),
                     d=(A[m].mean() - A["base"].mean()) * 100, dlo=np.percentile(d, 2.5), dhi=np.percentile(d, 97.5))
+
+# Per-round rates (attempt k of every task = round k), tests
+import itertools
+from scipy import stats as sst
+rounds = {m: A[m].mean(0) * 100 for m, _ in MODELS}
+signs = np.array(list(itertools.product([1, -1], repeat=T)))
+for m, _ in MODELS:
+    stats[m].update(mean=rounds[m].mean(), std=rounds[m].std(ddof=1))
+    if m != "base":
+        d = A[m].sum(1) - A["base"].sum(1)
+        stats[m]["p_task"] = float(np.mean(np.abs(signs @ d) >= abs(d.sum()) - 1e-9))
+        stats[m]["p_round"] = float(sst.ttest_ind(rounds[m], rounds["base"], equal_var=False).pvalue)
 json.dump(stats, open(f"{out}/fig_stats.json", "w"), indent=1)
 for m in stats:
-    print(m, {k: round(v, 1) for k, v in stats[m].items()})
+    print(m, {k: round(v, 3) for k, v in stats[m].items()})
 
-# Figure 1: success rate and difference vs base, with 95% intervals
-fig, (a1, a2) = plt.subplots(1, 2, figsize=(3.15, 1.35), gridspec_kw=dict(width_ratios=[1, 1], wspace=0.08))
+# Figure 1: per-round success with mean +- std; difference vs base with 95% interval and p
+fig, (a1, a2) = plt.subplots(1, 2, figsize=(3.15, 1.45), gridspec_kw=dict(width_ratios=[1, 1], wspace=0.08))
 ys = np.arange(len(MODELS))[::-1]
 for (m, lab), yy in zip(MODELS, ys):
     s = stats[m]
-    a1.plot([s["lo"], s["hi"]], [yy, yy], color=COL[m], lw=2, solid_capstyle="round")
-    a1.plot(s["rate"], yy, "o", ms=5, color=COL[m], mec="white", mew=1)
-    a1.text(s["rate"], yy + 0.28, f"{s['rate']:.1f}", ha="center", va="bottom", fontsize=7, color=TEXT)
+    jit = (np.arange(len(rounds[m])) % 3 - 1) * 0.09
+    a1.scatter(rounds[m], yy + jit, s=7, color=COL[m], alpha=0.45, lw=0, zorder=2)
+    a1.plot([s["mean"] - s["std"], s["mean"] + s["std"]], [yy, yy], color=COL[m], lw=2, solid_capstyle="round", zorder=3)
+    a1.plot(s["mean"], yy, "o", ms=5, color=COL[m], mec="white", mew=1, zorder=4)
+    a1.text(s["mean"], yy + 0.26, f"{s['mean']:.1f}$\\pm${s['std']:.1f}", ha="center", va="bottom", fontsize=6.5, color=TEXT)
     if m != "base":
         a2.plot([s["dlo"], s["dhi"]], [yy, yy], color=COL[m], lw=2, solid_capstyle="round")
         a2.plot(s["d"], yy, "o", ms=5, color=COL[m], mec="white", mew=1)
-        a2.text(s["d"], yy + 0.28, f"{s['d']:+.1f}", ha="center", va="bottom", fontsize=7, color=TEXT)
+        a2.text(s["d"], yy + 0.26, f"{s['d']:+.1f} ($p$={s['p_task']:.2f})", ha="center", va="bottom", fontsize=6.5, color=TEXT)
 a2.axvline(0, color="#888888", lw=0.8, ls=(0, (3, 2)))
 a1.set_yticks(ys); a1.set_yticklabels([l for _, l in MODELS]); a2.set_yticks([])
-a1.set_xlim(0, 60); a2.set_xlim(-12, 20)
-a1.set_xlabel("Success (%)"); a2.set_xlabel(r"$\Delta$ vs. Base (pp)")
+a1.set_xlim(10, 50); a2.set_xlim(-12, 20)
+a1.set_xlabel("Success per round (%)"); a2.set_xlabel(r"$\Delta$ vs. Base (pp)")
 for a in (a1, a2):
-    a.set_ylim(-0.6, len(MODELS) - 0.25)
+    a.set_ylim(-0.6, len(MODELS) - 0.2)
     a.grid(axis="x", color=GRID, lw=0.5); a.set_axisbelow(True)
     a.spines["left"].set_visible(a is a1)
     a.tick_params(axis="y", length=0)
